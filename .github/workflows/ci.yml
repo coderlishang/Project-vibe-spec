@@ -1,0 +1,45 @@
+name: Validate
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate skill, linters and installer
+        shell: bash
+        env:
+          VIBE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$VIBE_BASE" =~ ^0+$ ]] || ! git cat-file -e "$VIBE_BASE^{commit}" 2>/dev/null; then
+            unset VIBE_BASE
+          fi
+          bash tests/validate_skill.sh
+      - name: Verify Windows launcher from PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:RUNNER_TEMP "vibe project $([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $project | Out-Null
+          Push-Location $project
+          try {
+            $entry = Join-Path $env:GITHUB_WORKSPACE 'install.cmd'
+            & $entry
+            if ($LASTEXITCODE -ne 0 -or (Test-Path .agents)) { throw 'Dry run failed' }
+            & $entry project
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path .agents/skills/vibe-spec/SKILL.md)) { throw 'Project install failed' }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $project -Recurse -Force
+          }

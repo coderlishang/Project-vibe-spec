@@ -1,0 +1,23 @@
+# .vibe-spec.conf —— 项目既有规范与设计约定
+# 复制到被治理项目根目录并按项目实际修改；只写与 Skill 默认值不同的部分。
+# 项目已有规范与设计约定优先：冲突的默认规则在这里关闭或改路径，原因写进 AGENTS.md 或接入记录。
+# 行格式：key = value；# 起为注释；多个值用英文逗号分隔；路径为仓库内相对路径。
+
+# 关闭与项目既有规范或设计约定冲突的规则（规则 ID 见 lint 脚本；关闭的规则不再报告）
+# disable = VS01, VS02, VS09, VD02
+
+# 文档实际路径（默认值见 docs/onboarding.md；项目沿用其他目录时填真实路径）
+# document_map = docs/document-map.md
+# requirements_ledger = docs/requirements.md
+# requirements_dir = docs/requirements
+# decisions_ledger = docs/decisions.md
+# decisions_dir = docs/decisions
+# bugs_ledger = docs/bugs.md
+# progress_ledger = docs/progress.md
+# progress_dir = docs/progress
+# audits_dir = docs/audits
+# architecture = docs/architecture.md
+
+# 允许留在仓库根目录的其他 Markdown 文档（默认只允许 README.md、AGENTS.md、单行指针 CLAUDE.md、SKILL.md、LICENSE*）
+# 项目已有完整 CLAUDE.md 时把它列在这里以保留原内容
+# root_docs = DOCUMENT_MAP.md, CHANGELOG.md, CLAUDE.md

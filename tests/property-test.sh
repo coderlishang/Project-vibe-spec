@@ -4,13 +4,21 @@
 # 夹具全部运行时生成到系统临时目录并清理，不在仓库存放仿真代码文件。
 # 用法：bash tests/property-test.sh；PROP_SEED 指定随机种子，PROP_CASES 指定 lint 属性用例数，PROP_INSTALL_CASES 指定安装属性用例数。
 set -euo pipefail
+unset CDPATH
 
-repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 skill_dir="$repo_dir/.agents/skills/vibe-spec"
 seed="${PROP_SEED:-20261217}"
 cases="${PROP_CASES:-8}"
 install_cases="${PROP_INSTALL_CASES:-4}"
 work=""
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "PASS: $*"; }
+
+TMPDIR="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+export TMPDIR
+[[ "$TMPDIR/" != "$repo_dir/"* ]] || fail "TMPDIR 必须位于源码仓库之外，避免复制测试目录"
 
 cleanup() {
   local rc=$?
@@ -18,11 +26,8 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-work="$(mktemp -d "${TMPDIR:-/tmp}/vibe-spec-property.XXXXXX")"
+work="$(mktemp -d "$TMPDIR/vibe-spec-property.XXXXXX")"
 git_env=(-c core.hooksPath=/dev/null -c user.name=vibe-spec-test -c user.email=vibe-spec-test@example.invalid -c commit.gpgsign=false)
-
-fail() { echo "FAIL: $*" >&2; exit 1; }
-pass() { echo "PASS: $*"; }
 
 # 最小被治理项目：台账、文档地图与一个基线文件，作为提交基线
 base_repo() {
@@ -870,9 +875,19 @@ EOS
   pass "属性：.vibe-spec.conf 关闭的规则不再报告，未关闭的发现保持不变（${seed}）"
 }
 
+# 失败时先输出隔离安装的错误，避免清理临时目录后只剩用例名。
+expect_install() {
+  local home="$1" target="$2" label="$3" rc=0
+  HOME="$home" bash "$repo_dir/install.sh" "$target" > "$home/log" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    cat "$home/log" >&2
+    fail "${label}（退出码 ${rc}，种子 ${seed}）"
+  fi
+}
+
 # 升级不得越界，清单只持有分发文件，替换失败必须原样恢复。
 prop_install_boundaries() {
-  local i home target tag file outside rc
+  local i home target tag file outside rc diagnostic newline_file suite
   for ((i = 0; i < install_cases; i++)); do
     tag="$(perl -e 'srand(shift); print int rand 100000' "$((seed + i))")"
     home="$work/home $tag $i"
@@ -882,10 +897,22 @@ prop_install_boundaries() {
     outside="$home/outside"
     printf '%s\n' "$tag" > "$outside"
     mkdir "$home/.agents/skills/.vibe-spec-install.lock"
-    if HOME="$home" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1; then fail "误抢安装锁"; fi
+    if diagnostic="$(expect_install "$home" agents "锁冲突 $tag" 2>&1)"; then fail "误抢安装锁"; fi
+    [[ "$diagnostic" == *"安装锁已存在"* && "$diagnostic" == *"锁冲突 ${tag}"*"退出码 1"*"种子 ${seed}"* ]] ||
+      { printf '%s\n' "$diagnostic" >&2; fail "未报告锁冲突原因或复现信息"; }
     rmdir "$home/.agents/skills/.vibe-spec-install.lock"
+    # 在隔离副本中验证两个入口，避免测试把自己的解包目录归档。
+    mkdir -p "$home/tests" "$home/tmp $tag"
+    for suite in property-test.sh validate_skill.sh; do
+      cp "$repo_dir/tests/$suite" "$home/tests/$suite"
+      if (cd "$home" && TMPDIR="./tmp $tag" bash "tests/$suite") > "$home/log" 2>&1; then
+        fail "$suite 接受了仓库内的临时目录"
+      fi
+      grep -qF 'TMPDIR 必须位于源码仓库之外' "$home/log" || { cat "$home/log" >&2; fail "$suite 未检查临时目录"; }
+    done
     printf 'name: other-%s\n' "$tag" > "$target/SKILL.md"
     if HOME="$home" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1; then fail "错误替换其他 Skill"; fi
+    grep -qF '目标是其他 Skill' "$home/log" || { cat "$home/log" >&2; fail "未执行到目标身份检查"; }
     grep -qx "name: other-$tag" "$target/SKILL.md" || fail "其他 Skill 被改动"
     printf 'old %s\n' "$tag" > "$target/SKILL.md"
     if ln -s "$outside" "$home/probe" 2>/dev/null && [[ -L "$home/probe" ]]; then
@@ -898,26 +925,30 @@ prop_install_boundaries() {
       rm "$target/.vibe-spec-preserved"
     fi
     file="notes $tag [second].txt"
+    cp "$outside" "$target/$file"
+    newline_file=""
     case "$(uname -s)" in
       MINGW*|MSYS*|CYGWIN*) ;;
-      *) file="notes $tag"$'\n'"second.txt" ;;
+      *) newline_file="notes $tag"$'\n'"second.txt"; cp "$outside" "$target/$newline_file" ;;
     esac
-    cp "$outside" "$target/$file"
     mkdir "$target/.vibe-spec-staging.$tag"
     cp "$outside" "$target/.vibe-spec-staging.$tag/local"
-    HOME="$home" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1 || fail "特殊路径升级失败（${tag}）"
-    cmp "$outside" "$target/.vibe-spec-preserved/$file" || fail "换行文件名未保留"
+    expect_install "$home" agents "特殊路径升级失败（${tag}）"
+    cmp "$outside" "$target/.vibe-spec-preserved/$file" || fail "含空格与方括号的文件名未保留"
+    if [[ -n "$newline_file" ]]; then
+      cmp "$outside" "$target/.vibe-spec-preserved/$newline_file" || fail "换行文件名未保留"
+    fi
     cmp "$outside" "$target/.vibe-spec-preserved/.vibe-spec-staging.$tag/local" || fail "误删同名前缀目录"
     printf 'custom %s\n' "$tag" >> "$target/docs/routing.md"
     printf 'old %s\n' "$tag" > "$target/scripts/VibeSpec.pm"
     grep -v ' scripts/VibeSpec.pm$' "$target/.vibe-spec-manifest" > "$home/edited"
     printf '%s scripts/VibeSpec.pm\n' "$(cksum < "$target/scripts/VibeSpec.pm")" >> "$home/edited"
     mv "$home/edited" "$target/.vibe-spec-manifest"
-    HOME="$home" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1 || fail "同版旧包升级失败"
+    expect_install "$home" agents "同版旧包升级失败"
     cmp "$skill_dir/scripts/VibeSpec.pm" "$target/scripts/VibeSpec.pm" || fail "同版旧包未更新"
     grep -qx "custom $tag" "$target/.vibe-spec-preserved/docs/routing.md" || fail "同版更新丢失用户修改"
     rm "$target/scripts/VibeSpec.pm"
-    HOME="$home" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1 || fail "同版本补齐失败"
+    expect_install "$home" agents "同版本补齐失败"
     cmp "$skill_dir/scripts/VibeSpec.pm" "$target/scripts/VibeSpec.pm" || fail "同版本缺文件未恢复"
     mkdir "$home/bin"
     cat > "$home/bin/mv" <<'EOS'
@@ -930,7 +961,7 @@ EOS
     cp -Rp "$target" "$home/before"
     rc=0
     HOME="$home" PATH="$home/bin:$PATH" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1 || rc=$?
-    [[ "$rc" == 77 && ! -e "$home/.agents/skills/.vibe-spec-install.lock" ]] || fail "切换失败未正确返回或清理（${tag}）"
+    [[ "$rc" == 77 && ! -e "$home/.agents/skills/.vibe-spec-install.lock" ]] || { cat "$home/log" >&2; fail "切换失败未正确返回或清理（${tag}）"; }
     diff -r "$home/before" "$target" || fail "切换失败未还原（${tag}）"
   done
   pass "属性：拒绝越界写入，保留特殊路径，同版可修复，切换失败可恢复（${seed}）"
@@ -947,14 +978,14 @@ prop_git_upgrades() {
     printf 'old\n' > "$target/SKILL.md"
     git -C "$target" "${git_env[@]}" add -A
     git -C "$target" "${git_env[@]}" commit -qm old
-    HOME="$home" bash "$repo_dir/install.sh" claude > "$home/log"
+    expect_install "$home" claude "Git 旧版升级失败"
     printf '*.ini\n' > "$target/.gitignore"
     git -C "$target" "${git_env[@]}" add .gitignore
     git -C "$target" "${git_env[@]}" commit -qm own
     printf '%s\n' "$name" > "$target/$name"
     for version in 1.0 1.1; do
       printf '%s\n' "$version" > "$target/VERSION"
-      HOME="$home" bash "$repo_dir/install.sh" claude > "$home/log"
+      expect_install "$home" claude "Git 连续升级失败"
       [[ -f "$target/.gitignore" && "$(cat "$target/$name")" == "$name" ]] || fail "连续升级删除用户文件（${name}）"
       if manifest_has "$target/.vibe-spec-manifest" "$name" || manifest_has "$target/.vibe-spec-manifest" .gitignore; then
         fail "清单混入用户文件（${name}）"

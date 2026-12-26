@@ -100,7 +100,9 @@ Gitee 把 clone 地址换成 `https://gitee.com/codelishang/project-vibe-spec`�
 bash tests/validate_skill.sh
 ```
 
-校验覆盖元数据、文件与布局约束、相对链接和关键契约断言，并在隔离的临时目录里真实执行安装脚本：核对显式目标的安装产物，确认不带参数时不写入任何文件、在源码仓库内执行 `project` 不会把技能装回自身。GitHub Actions 配置了 Ubuntu、macOS 和 Windows Git Bash 三个平台，Windows 另从 PowerShell 调用批处理入口。
+校验覆盖元数据、文件布局、相对链接和关键契约。安装测试在隔离的临时目录里核对各目标的安装产物，确认不带参数时不写入文件，在源码仓库内执行 `project` 时跳过安装。
+
+在 Windows Git Bash 中运行同一命令，还会通过 PowerShell 验证 `install.cmd` 的无参数预览和项目安装。
 
 修过的每个 Bug 都在属性测试里固化为不变量，由随机输入批量验证；`validate_skill.sh` 会一并执行：
 

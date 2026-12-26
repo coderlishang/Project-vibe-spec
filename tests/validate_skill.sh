@@ -3,14 +3,21 @@
 # 兼容 bash 3.2+。只在系统临时目录下创建隔离目录，退出时清理；不读写真实的用户目录。
 # 用法：bash tests/validate_skill.sh
 set -euo pipefail
+unset CDPATH
 
-repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 安装用例会切换工作目录，临时 HOME 必须始终指向同一个绝对路径。
+TMPDIR="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+export TMPDIR
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 skill_dir="$repo_dir/.agents/skills/vibe-spec"
 skill="${skill_dir}/SKILL.md"
 agents_md="${repo_dir}/AGENTS.md"
 readme_md="${repo_dir}/README.md"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+[[ "$TMPDIR/" != "$repo_dir/"* ]] || fail "TMPDIR 必须位于源码仓库之外，避免复制测试目录"
 
 # 临时目录统一放 tmp_root 下，退出时清理；根目录须在父 shell 创建，放进 $(...) 会被子 shell 丢弃。
 tmp_root=""
@@ -134,7 +141,7 @@ while IFS= read -r -d '' tpl; do
 done < <(find "$repo_dir/docs" -type f -print0)
 
 # --- 2c. git 暂存区里的路径大小写须与工作区一致 ---
-# 大小写不敏感文件系统上只改大小写的重命名，git add 不会记录，提交后 Linux/CI 找不到小写文件。
+# 大小写不敏感的文件系统可能漏记仅改变大小写的重命名，导致 Linux 检出后找不到文件。
 if git -C "$repo_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   tracked="$(git -C "$repo_dir" ls-files -- docs .agents)"
   for f in "${required_files[@]}"; do
@@ -357,7 +364,6 @@ assert_contains '## 何时读取' "$rule_map"
 for n in $(seq 1 33); do
   grep -qE "^\| $n \|" "$rule_map" || fail "AGENTS.md 条目 $n 未登记到 docs/rule-map.md"
 done
-assert_contains 'windows-latest' "$repo_dir/.github/workflows/ci.yml"
 assert_contains 'install.sh' "$repo_dir/install.cmd"
 assert_contains 'install-files.txt' "$repo_dir/install.sh"
 assert_contains '项目约定优先' "$skill"
@@ -777,6 +783,23 @@ else
   smoke_rc=0
   ( cd "$repo_dir" && HOME="$smoke_home" bash ./install.sh bogus ) >/dev/null 2>&1 || smoke_rc=$?
   ((smoke_rc == 1)) || fail "install.sh 对未知参数应以退出码 1 结束（实际 ${smoke_rc}）"
+
+  # 从带空格的独立项目调用 Windows 批处理入口，沿用冒烟测试的临时目录和清理机制。
+  case "$OSTYPE" in
+    msys*|cygwin*)
+      project="$smoke_home/windows project"
+      git init -q "$project"
+      powershell="$(command -v pwsh.exe || command -v powershell.exe)" || fail "找不到 PowerShell，无法验证 install.cmd"
+      entry="$(cygpath -w "$repo_dir/install.cmd")"
+      ( cd "$project" && run_bounded 90 env HOME="$smoke_home" VIBE_ENTRY="$entry" "$powershell" -NoProfile -NonInteractive -Command '
+          $ErrorActionPreference = "Stop"
+          & $env:VIBE_ENTRY
+          if ($LASTEXITCODE -ne 0 -or (Test-Path .agents)) { throw "Dry run failed" }
+          & $env:VIBE_ENTRY project
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path .agents/skills/vibe-spec/SKILL.md -PathType Leaf)) { throw "Project install failed" }
+        ' ) || fail "install.cmd 预览或项目安装失败"
+      ;;
+  esac
 fi
 
 echo "vibe-spec static validation: PASS"

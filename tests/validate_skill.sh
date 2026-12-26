@@ -84,7 +84,7 @@ in_list() {
 # 被 git 忽略的本地文档不属于仓库内容：不参与下列检查，也不随技能安装
 ignored_files="$(git -C "$repo_dir" -c core.quotePath=false ls-files --others --ignored --exclude-standard 2>/dev/null || true)"
 is_ignored() {
-  [[ -n "$ignored_files" ]] && grep -qxF -- "${1#"$repo_dir"/}" <<< "$ignored_files"
+  [[ $'\n'"$ignored_files"$'\n' == *$'\n'"${1#"$repo_dir"/}"$'\n'* ]]
 }
 
 # --- 2b. 布局约束：根目录只留 README.md、AGENTS.md；docs/ 与 .agents/ 平级，Skill 位于 .agents/skills/vibe-spec/ ---
@@ -130,13 +130,12 @@ done < <(find "$repo_dir/docs" -type f -print0)
 # docs/ 下的文件名须为小写 kebab-case；记录前缀（REQ-/ADR-）与序号占位符 NNN 除外。
 while IFS= read -r -d '' tpl; do
   is_ignored "$tpl" && continue
-  name="$(basename "$tpl")"
+  name="${tpl##*/}"
   name="${name%.template}"
   case "$name" in
     REQ-* | ADR-*) name="${name#????NNN-}" ;;
   esac
-  lower="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
-  [[ "$name" == "$lower" && "$name" != *_* ]] \
+  [[ "$name" != *[ABCDEFGHIJKLMNOPQRSTUVWXYZ_]* ]] \
     || fail "docs/ 下的文件名须用小写 kebab-case: ${tpl#"$repo_dir/"}"
 done < <(find "$repo_dir/docs" -type f -print0)
 
@@ -146,7 +145,7 @@ if git -C "$repo_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   tracked="$(git -C "$repo_dir" ls-files -- docs .agents)"
   for f in "${required_files[@]}"; do
     case "$f" in docs/* | .agents/*) ;; *) continue ;; esac
-    if ! printf '%s\n' "$tracked" | grep -qxF -- "$f"; then
+    if [[ $'\n'"$tracked"$'\n' != *$'\n'"$f"$'\n'* ]]; then
       if printf '%s\n' "$tracked" | grep -qixF -- "$f"; then
         fail "git 暂存区里的路径大小写与工作区不一致: ${f}（只改大小写的重命名要用两步 git mv）"
       fi
@@ -157,8 +156,8 @@ fi
 # --- 3. 每份参考文档（docs/*.md）有「何时读取」导航，且被 SKILL.md 索引 ---
 while IFS= read -r -d '' ref; do
   is_ignored "$ref" && continue
-  grep -q '^## 何时读取' "$ref" || fail "$(basename "$ref") 缺少 '## 何时读取'"
-  grep -qF "docs/$(basename "$ref")" "$skill" || fail "SKILL.md 未索引 $(basename "$ref")"
+  grep -q '^## 何时读取' "$ref" || fail "${ref##*/} 缺少 '## 何时读取'"
+  grep -qF "docs/${ref##*/}" "$skill" || fail "SKILL.md 未索引 ${ref##*/}"
 done < <(find "$repo_dir/docs" -mindepth 1 -maxdepth 1 -name '*.md' -type f -print0)
 
 # --- 4. 相对链接有效性；技能目录里的 docs 是指向仓库根 docs/ 的符号链接，链接须物理可达 ---
@@ -166,7 +165,7 @@ done < <(find "$repo_dir/docs" -mindepth 1 -maxdepth 1 -name '*.md' -type f -pri
 broken=()
 check_file_links() {
   local file="$1" dir target targets rel
-  dir="$(dirname "$file")"
+  dir="${file%/*}"
   targets="$(grep -oE '\]\([^)]+\)' "$file" | sed -e 's/^](//' -e 's/)$//' || true)"
   [[ -z "$targets" ]] && return 0
   while IFS= read -r target; do
@@ -198,8 +197,15 @@ if grep -qE 'TODO|TBD|FIXME' "$skill" "$repo_dir"/docs/*.md; then
 fi
 
 # --- 6. 关键契约断言（字面匹配，避免正则误判） ---
+assert_file=""
+assert_text=""
 assert_contains() {
-  grep -qF -- "$1" "$2" || fail "$2 缺少关键内容: $1"
+  local LC_ALL=C
+  if [[ "$assert_file" != "$2" ]]; then
+    assert_text="$(< "$2")"
+    assert_file="$2"
+  fi
+  [[ "$assert_text" == *"$1"* ]] || fail "$2 缺少关键内容: $1"
 }
 
 assert_contains '治理强度由本次任务决定' "$skill"

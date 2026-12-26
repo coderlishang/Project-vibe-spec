@@ -5,8 +5,9 @@
 use strict;
 use warnings;
 use File::Find;
-use FindBin qw($RealBin);
-use lib $RealBin;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use lib dirname(abs_path(__FILE__));
 use VibeSpec qw(load_conf default_value);
 
 my $root = shift // '.';
@@ -34,7 +35,7 @@ find({ no_chdir => 1, wanted => sub {
         $File::Find::prune = 1;
         return;
     }
-    push @md, $p if -f $p && !-l $p && $p =~ /\.md$/ && $p !~ /\.template$/;
+    push @md, $p if $p =~ /\.md$/ && -f $p && !-l $p;
 } }, '.');
 @md = sort @md;
 
@@ -54,7 +55,10 @@ my %schema = (
 );
 
 my (%id_line, %style);
+# 台账只匹配三位编号，保留前导零并与四位编号区分。
+my $adr_numbers = '';
 for my $p (@md) {
+    vec($adr_numbers, $1, 1) = 1 if $p =~ m{^\Q$dec_dir\E/(?:ADR-)?(\d{3})-};
     my @l = slurp $p;
     my ($name) = $p =~ m{([^/]+)\z};
 
@@ -158,7 +162,7 @@ for my $pair ([$req_ledger, 'REQ'], [$dec_ledger, 'ADR'], [$bugs_ledger, 'BUG'])
             my $no = $1;
             flag('VD03', "$led:" . ($i + 1), "台账编号重复：$id") if $seen{$no};
             $seen{$no} = 1;
-            if ($prefix eq 'ADR' && !grep { m{^\Q$dec_dir\E/(?:ADR-)?$no-} } @md) {
+            if ($prefix eq 'ADR' && !vec($adr_numbers, $no, 1)) {
                 flag('VD08', "$led:" . ($i + 1), "台账记录没有对应文件：$id");
             }
         }

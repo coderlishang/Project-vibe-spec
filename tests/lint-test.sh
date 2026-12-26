@@ -22,7 +22,7 @@ git_env=(-c core.hooksPath=/dev/null -c user.name=vibe-spec-test -c user.email=v
 # emit <root> <相对路径>：从 stdin 写入一个夹具文件
 emit() {
   local dest="$1/$2"
-  mkdir -p "$(dirname "$dest")"
+  mkdir -p "${dest%/*}"
   cat > "$dest"
 }
 
@@ -682,14 +682,20 @@ EOS
 # 用基线搭一个已提交的仓库，再叠加一层改动；输出仓库路径
 # bash 函数名不能带连字符，叠加层用 case 分发
 build() {
+  set -e
   local overlay="$1"
   local root="$work/$2"
   rm -rf "$root"
-  mkdir -p "$root"
-  base_project "$root"
-  git -C "$root" init -q
-  git -C "$root" "${git_env[@]}" add -A
-  git -C "$root" "${git_env[@]}" commit -q -m base
+  # 每个叠加层使用独立副本，提交、索引与工作区互不影响。
+  local base="$work/base"
+  if [[ ! -d "$base" ]]; then
+    mkdir -p "$base"
+    base_project "$base"
+    git -C "$base" init -q
+    git -C "$base" "${git_env[@]}" add -A
+    git -C "$base" "${git_env[@]}" commit -q -m base
+  fi
+  cp -Rp "$base" "$root"
   case "$overlay" in
     bad)       overlay_bad "$root" ;;
     bad-docs)  overlay_bad_docs "$root" ;;

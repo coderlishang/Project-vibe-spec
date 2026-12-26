@@ -4,8 +4,9 @@
 # 每条发现输出一行「规则ID<TAB>路径:行<TAB>说明」，有发现时退出码为 1。只读，不修改任何文件。
 use strict;
 use warnings;
-use FindBin qw($RealBin);
-use lib $RealBin;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use lib dirname(abs_path(__FILE__));
 use VibeSpec qw(load_conf);
 
 my $base = shift // 'HEAD';
@@ -72,6 +73,7 @@ sub tail_line {
 sub split_cmt {
     my ($t, $hash, $perl, $sql) = @_;
     return ($t, undef) if $t =~ /^#!/;
+    return ($t, undef) unless index($t, '//') >= 0 || ($hash && index($t, '#') >= 0) || ($sql && index($t, '--') >= 0);
     my $q = '';
     for (my $i = 0; $i < length $t; $i++) {
         my $c = substr($t, $i, 1);
@@ -105,6 +107,7 @@ sub track { push @files, $_[0] unless $seen{$_[0]}++; $changed{$_[0]} = 1 unless
 my @diff = ('git', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--numstat', '-z');
 my (%stat, %statw, @paths);
 for my $ignore_space (0, 1) {
+    last if $ignore_space && !%stat;
     open my $dh, '-|', @diff, ($ignore_space ? '-w' : ('-U0', '-p')), $base, '--' or die "git diff: $!\n";
     {
         local $/ = "\0";
@@ -128,6 +131,8 @@ for my $ignore_space (0, 1) {
         if ($l =~ /^diff --git /) {
             $f = shift @paths;
             die "Git 补丁与文件列表不一致\n" unless defined $f;
+            # 夹具保留文件统计，无需保存不会参与规则检查的补丁内容。
+            undef $f if $f =~ $is_fixture;
             undef $n;
             next;
         }
@@ -147,17 +152,17 @@ for my $ignore_space (0, 1) {
 
 
 open my $uh, '-|', 'git', '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z' or die "git ls-files: $!\n";
-my $untracked = do { local $/; <$uh> };
-close $uh or die "git ls-files 失败\n";
-for my $u (split /\0/, $untracked // '') {
-    next if -l $u || !-f $u || $u =~ $is_fixture;
-    track($u);
-    push @{ $hunk{$u} }, [0, 0, 1];
-    open my $h, '<:raw', $u or die "$u: $!\n";
-    next if -B $h;
-    my $i = 0;
-    while (my $l = <$h>) { $i++; (my $t = $l) =~ s/\r?\n\z//; $add{$u}{$i} = $t }
+{
+    local $/ = "\0";
+    while (my $u = <$uh>) {
+        chomp $u;
+        next if -l $u || !-f $u || $u =~ $is_fixture;
+        track($u);
+        # 未跟踪文件整份检查，无需为每行构建补丁和行号表。
+        $add{$u} = undef;
+    }
 }
+close $uh or die "git ls-files 失败\n";
 
 my @out;
 sub flag { push @out, join("\t", @_) }
@@ -171,9 +176,12 @@ my @log_heads = (
 );
 
 for my $f (@files) {
-    next if $f =~ $is_fixture || !$add{$f} || -l $f || !-f $f;
-    my @content;
+    next if $f =~ $is_fixture || !exists $add{$f} || -l $f || !-f $f;
+    my (@content, %req_file);
+    my $indexed = 0;
     open my $fh, '<:raw', $f or die "$f: $!\n";
+    my $whole = !defined $add{$f};
+    next if $whole && -B $fh;
     @content = <$fh>;
     close $fh;
     # 逐行推算行首是否处在块注释内
@@ -195,8 +203,9 @@ for my $f (@files) {
         }
         $blk[ $ln - 1 ];
     };
-    my @lines = sort { $a <=> $b } keys %{ $add{$f} || {} };
-    next unless @lines;
+    my @lines = $whole ? () : sort { $a <=> $b } keys %{ $add{$f} };
+    my $count = $whole ? scalar @content : scalar @lines;
+    next unless $count;
 
     my $is_doc  = $f =~ /\.(?:md|md\.template|txt|rst)$/i;
     my $is_test = $f =~ m{(?:^|/)(?:tests?|specs?|__tests__)(?:/|$)}i
@@ -212,8 +221,12 @@ for my $f (@files) {
     my $hash = $f =~ /\.(?:py|rb|sh|bash|zsh|ya?ml|tf|pl|r|coffee|ps1|properties|ini|toml|cfg|conf)$/i
         || $f =~ m{(?:^|/)(?:Dockerfile|Makefile|Rakefile|Gemfile|CMakeLists\.txt|\.gitignore|\.env\.example)$};
 
-    for my $n (@lines) {
-        my $t = $add{$f}{$n};
+    my ($enclosing, $scanned) = ('', 0);
+    my (%calls, @methods);
+    for my $i (0 .. $count - 1) {
+        my $n = $whole ? $i + 1 : $lines[$i];
+        my $t = $whole ? $content[$n - 1] : $add{$f}{$n};
+        $t =~ s/\r?\n\z// if $whole;
         next if $t =~ /\0/ || length $t > 2000;
         my ($code, $cmt) = split_cmt($t, $hash, $perl, $is_sql);
         my $line_cmt;
@@ -306,9 +319,8 @@ for my $f (@files) {
             my $annotated = 0;
             if (defined $name) {
                 # 构造函数不是可抽取的方法：TS 的 constructor 与和所在类同名、无返回类型的声明
-                my $enclosing = '';
-                for (my $k = $n - 1; $k >= 1; $k--) {
-                    if ($content[ $k - 1 ] =~ /\b(?:class|interface|enum|record|struct)\s+([A-Za-z_]\w*)/) { $enclosing = $1; last }
+                while ($scanned < $n - 1) {
+                    $enclosing = $1 if $content[$scanned++] =~ /\b(?:class|interface|enum|record|struct)\s+([A-Za-z_]\w*)/;
                 }
                 undef $name if $name eq 'constructor' || ($enclosing ne '' && $name eq $enclosing);
             }
@@ -319,15 +331,9 @@ for my $f (@files) {
                     $annotated = $pl =~ /^\s*\@/;
                     last;
                 }
-                my $cnt = 0;
-                for my $l (@content) {
-                    $cnt += () = $l =~ /(?<![A-Za-z0-9_\$])\Q$name\E\s*\(/g;
-                    # 方法引用（this::m、::m）也算调用，但不重复计数 self::m(...) 这类带括号的调用
-                    $cnt += () = $l =~ /::\Q$name\E(?![\w(])/g;
-                }
                 if (!$annotated && $name !~ /^(?:__\w+|setUp|tearDown|setUpBeforeClass|tearDownAfterClass|serialize|unserialize)$/) {
-                    flag('VS07', "$f:$n", '私有方法未被调用') if $cnt <= 1;
-                    flag('VS07', "$f:$n", '只在一个位置调用，不抽成单独的方法') if $cnt == 2;
+                    push @methods, $n, $name;
+                    $calls{$name} = 0;
                 }
             }
         }
@@ -361,19 +367,22 @@ for my $f (@files) {
                 my $id = $cell[1] // '';
                 $id =~ s/^\s+|\s+$//g;
                 if ($id =~ /^REQ-\d{3}$/) {
-                    my @rf;
-                    if (-d $req_dir) {
+                    # 只在台账首次需要匹配时遍历，重复编号沿用原先的首个文件。
+                    if (!$indexed && -d $req_dir) {
                         opendir my $dir, $req_dir or die "$req_dir: $!\n";
-                        @rf = map { "$req_dir/$_" } grep { /^\Q$id\E-.+\.md\z/ } readdir $dir;
+                        while (defined(my $entry = readdir $dir)) {
+                            next unless $entry =~ /^(REQ-\d{3})-.+\.md\z/;
+                            $req_file{$1} = $entry unless exists $req_file{$1};
+                        }
                         closedir $dir;
+                        $indexed = 1;
                     }
-                    # 只有台账一行、没有需求记录文件的是轻量任务，不要求验收记录
-                    $standard = 1 unless @rf;
-                    for my $rf (@rf) {
+                    $standard = 1 unless exists $req_file{$id};
+                    if (exists $req_file{$id}) {
+                        my $rf = "$req_dir/$req_file{$id}";
                         my $rl = '';
                         if (open my $rh, '<:raw', $rf) { local $/; $rl = <$rh> // ''; close $rh }
                         $standard = 1 if $rl =~ /^\s*(?:[-*>]\s*)?级别\s*(?:：|:)\s*标准\s*$/m;
-                        last;
                     }
                 }
                 else { $standard = 1 }
@@ -388,26 +397,47 @@ for my $f (@files) {
         }
     }
 
+    # VS07 只统计候选名称。重载共享引用次数，但逐声明报告。
+    if (%calls) {
+        for (@content) {
+            my $l = $_;
+            while ($l =~ /(?<![\w\$])(\w+)\s*\(/g) { ++$calls{$1} if exists $calls{$1} }
+            # self::m(...) 已计入直接调用。
+            while ($l =~ /::(\w+)(?![\w(])/g) { ++$calls{$1} if exists $calls{$1} }
+        }
+        while (@methods) {
+            my $cnt = $calls{pop @methods};
+            my $n = pop @methods;
+            flag('VS07', "$f:$n", '私有方法未被调用') if $cnt <= 1;
+            flag('VS07', "$f:$n", '只在一个位置调用，不抽成单独的方法') if $cnt == 2;
+        }
+    }
+
     # VS09 纯新增代码插在既有内容中间；声明行与类/块末尾（其后只剩收尾行）除外
-    if ($is_src) {
-        my @old;
+    if ($is_src && !$whole) {
+        my $last_code;
         for my $hunk (@{ $hunk{$f} }) {
             my ($os, $ol, $ns) = @$hunk;
             next unless $ol == 0 && $os > 0;
-            @old = git_lines('git', 'show', "$base:$f") unless @old;
-            next unless grep { !tail_line($_) } @old[ $os .. $#old ];
-            my ($k, $decl) = ($ns, 1);
-            while (exists $add{$f}{$k}) { $decl = 0 unless $add{$f}{$k} =~ $import_like; $k++ }
-            flag('VS09', "$f:$ns", '新增代码放在类或文件的末尾') unless $decl;
+            my $k = $ns;
+            $k++ while exists $add{$f}{$k} && $add{$f}{$k} =~ $import_like;
+            next unless exists $add{$f}{$k};
+
+            # 旧文件只读一次，所有插入点共用最后一个非收尾行的位置。
+            unless (defined $last_code) {
+                my @old = git_lines('git', 'show', "$base:$f");
+                pop @old while @old && tail_line($old[-1]);
+                $last_code = scalar @old;
+            }
+            flag('VS09', "$f:$ns", '新增代码放在类或文件的末尾') if $os < $last_code;
         }
     }
+    delete $add{$f};
 }
 
 # 文件级检查
 my @changed = keys %changed;
 my $has = sub { grep { /$_[0]/ } @changed };
-# 仅本地维护、已被 Git 忽略的台账不应让开发机和干净检出产生不同结论。
-my @ledgers = git_lines('git', '--literal-pathspecs', 'ls-files', '--cached', '--others', '--exclude-standard', '--', $req_ledger, $bugs_ledger);
 my @records = grep { -f $_ && !-l $_ } @changed;
 my $record_re = join '|', map { quotemeta($_) . (m{/$} ? '[^/]+\.md\z' : '\z') }
     ($req_ledger, "$req_dir/", $dec_ledger, "$dec_dir/", $bugs_ledger, "$audits_dir/", $prog_ledger, "$prog_dir/");
@@ -417,7 +447,9 @@ if (($has->(qr{(?:^|/)(?:migrations?|db[/\\]migrate|flyway|liquibase)/}) || $has
     flag('VS11', "$dec_dir:0", '迁移、依赖或架构基线有变更，同一改动里没有 ADR');
 }
 if ((grep { !/\.(?:md|md\.template|txt|json|ya?ml|lock)$/ && !m{^docs/} && !m{(?:^|/)\.[^/]+$} } @changed)
-    && @ledgers && !(grep { /^(?:$record_re)/ } @records)) {
+    && !(grep { /^(?:$record_re)/ } @records)
+    # 只有缺少记录时才查询台账，排除 Git 忽略的本地记录。
+    && git_lines('git', '--literal-pathspecs', 'ls-files', '--cached', '--others', '--exclude-standard', '--', $req_ledger, $bugs_ledger)) {
     flag('VS12', 'docs:0', '改动了代码，同一改动里没有需求、Bug 或决策记录');
 }
 flag('VS10', "$_:0", '仅空白字符变化') for grep { $stat{$_} && !($statw{$_} // 0) } sort keys %stat;

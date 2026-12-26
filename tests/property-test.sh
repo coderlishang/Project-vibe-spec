@@ -31,7 +31,11 @@ git_env=(-c core.hooksPath=/dev/null -c user.name=vibe-spec-test -c user.email=v
 
 # 最小被治理项目：台账、文档地图与一个基线文件，作为提交基线
 base_repo() {
-  local r="$1"
+  local r="$work/base"
+  if [[ -d "$r" ]]; then
+    cp -Rp "$r" "$1"
+    return
+  fi
   mkdir -p "$r/docs/requirements" "$r/src"
   cat > "$r/docs/requirements.md" <<'EOS'
 # 需求台账
@@ -50,6 +54,7 @@ EOS
   git -C "$r" init -q
   git -C "$r" "${git_env[@]}" add -A
   git -C "$r" "${git_env[@]}" commit -q -m base
+  cp -Rp "$r" "$1"
 }
 
 # 参数为 diff 或 docs 与仓库根；仅解析标准输出，Git 的换行警告留在标准错误
@@ -86,7 +91,7 @@ must_flag() {
 
 # 目录内所有文件的内容指纹，用于断言安装前后完全一致
 snapshot() {
-  (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(cksum < "$f")" "$f"; done)
+  (cd "$1" && find . -type f -exec cksum {} + | LC_ALL=C sort)
 }
 
 # 安装产物中应有的相对路径；用于区分旧版残留与新版文件
@@ -950,6 +955,13 @@ prop_install_boundaries() {
     rm "$target/scripts/VibeSpec.pm"
     expect_install "$home" agents "同版本补齐失败"
     cmp "$skill_dir/scripts/VibeSpec.pm" "$target/scripts/VibeSpec.pm" || fail "同版本缺文件未恢复"
+    if [[ -L "$home/probe" ]]; then
+      mv "$target/docs" "$home/external-$tag"
+      ln -s "$home/external-$tag" "$target/docs"
+      expect_install "$home" agents "同版链接目录修复失败"
+      [[ ! -L "$target/docs" && -L "$target/.vibe-spec-preserved/docs.1" ]] || fail "链接未隔离或覆盖保留目录"
+      cmp "$repo_dir/docs/routing.md" "$home/external-$tag/routing.md" || fail "外部目录被改动"
+    fi
     mkdir "$home/bin"
     cat > "$home/bin/mv" <<'EOS'
 #!/usr/bin/env bash
@@ -963,12 +975,27 @@ EOS
     HOME="$home" PATH="$home/bin:$PATH" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1 || rc=$?
     [[ "$rc" == 77 && ! -e "$home/.agents/skills/.vibe-spec-install.lock" ]] || { cat "$home/log" >&2; fail "切换失败未正确返回或清理（${tag}）"; }
     diff -r "$home/before" "$target" || fail "切换失败未还原（${tag}）"
+    rm "$home/bin/mv"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "1 1 wrong-path"' > "$home/bin/cksum"
+    chmod +x "$home/bin/cksum"
+    if HOME="$home" PATH="$home/bin:$PATH" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1; then
+      fail "不完整的校验结果被接受（${tag}）"
+    fi
+    [[ ! -e "$home/.agents/skills/.vibe-spec-install.lock" ]] || fail "校验失败未释放锁"
+    diff -r "$home/before" "$target" || fail "校验失败改动了目标"
+    printf '%s\n' '#!/usr/bin/env bash' '"$REAL_CKSUM" "$@" || exit 1' 'echo "1 1 extra"' > "$home/bin/cksum"
+    if REAL_CKSUM="$(command -v cksum)" HOME="$home" PATH="$home/bin:$PATH" bash "$repo_dir/install.sh" agents > "$home/log" 2>&1; then
+      fail "多余校验结果被接受（${tag}）"
+    fi
+    grep -qF '多余记录' "$home/log" || { cat "$home/log" >&2; fail "校验异常未报告原因"; }
+    [[ ! -e "$home/.agents/skills/.vibe-spec-install.lock" ]] || fail "校验异常未释放锁"
+    diff -r "$home/before" "$target" || fail "校验异常改动了目标"
   done
   pass "属性：拒绝越界写入，保留特殊路径，同版可修复，切换失败可恢复（${seed}）"
 }
 
 prop_git_upgrades() {
-  local i home target name version
+  local i home target name version j count
   for ((i = 0; i < install_cases; i++)); do
     home="$work/git-home-$i"
     target="$home/.claude/skills/vibe-spec"
@@ -976,9 +1003,28 @@ prop_git_upgrades() {
     mkdir -p "$target"
     git -C "$target" init -q
     printf 'old\n' > "$target/SKILL.md"
+    count=$((33 + (seed + i) % 10))
+    for ((j = 0; j < count; j++)); do printf 'base\n' > "$target/old [$j]"; done
     git -C "$target" "${git_env[@]}" add -A
     git -C "$target" "${git_env[@]}" commit -qm old
+    printf 'staged\n' > "$target/old [1]"
+    git -C "$target" --literal-pathspecs add -- 'old [1]'
+    printf 'dirty\n' > "$target/old [32]"
+    git -C "$target" update-index --assume-unchanged -- 'old [2]'
+    git -C "$target" update-index --skip-worktree -- 'old [3]'
+    printf 'hidden %s\n' "$name" > "$target/old [2]"
+    printf 'sparse %s\n' "$name" > "$target/old [3]"
     expect_install "$home" claude "Git 旧版升级失败"
+    for ((j = 0; j < count; j++)); do
+      [[ ! -e "$target/old [$j]" ]] || fail "旧克隆残留文件（${j}）"
+      case "$j" in
+        1) grep -qx staged "$target/.vibe-spec-preserved/old [$j]" || fail "丢失暂存修改" ;;
+        2) grep -qxF "hidden $name" "$target/.vibe-spec-preserved/old [$j]" || fail "丢失假定未变文件的修改" ;;
+        3) grep -qxF "sparse $name" "$target/.vibe-spec-preserved/old [$j]" || fail "丢失跳过工作区文件的修改" ;;
+        32) grep -qx dirty "$target/.vibe-spec-preserved/old [$j]" || fail "丢失工作区修改" ;;
+        *) [[ ! -e "$target/.vibe-spec-preserved/old [$j]" ]] || fail "未修改原件误入保留区" ;;
+      esac
+    done
     printf '*.ini\n' > "$target/.gitignore"
     git -C "$target" "${git_env[@]}" add .gitignore
     git -C "$target" "${git_env[@]}" commit -qm own
@@ -1041,7 +1087,31 @@ prop_diff_inputs() {
   pass "属性：空仓库和特殊路径准确定位，删除与模板不充当证据，错误配置明确失败（${seed}）"
 }
 
+# 多处插入只检查声明以外的行，重载按声明报告，编号须逐位匹配。
+prop_bulk_scans() {
+  local root="$work/bulk" out tag id
+  base_repo "$root"
+  tag="m$((seed % 10000))"
+  printf -v id '%03d' "$((100 + seed % 800))"
+  printf 'class Demo {\nint a;\nint b;\n}\n// 末尾\n' > "$root/src/Demo.java"
+  git -C "$root" "${git_env[@]}" add -A
+  git -C "$root" "${git_env[@]}" commit -qm baseline
+  printf 'class Demo {\nimport demo.X;\nint a;\nint x;\nint b;\nint y;\n}\n// 末尾\n' > "$root/src/Demo.java"
+  printf 'class Outer {\r\nprivate Outer() {}\r\nprivate void %s() {}\r\nprivate void %s(int i) {}\r\nprivate void %sX() {}\r\nvoid use() { %sX(); this::%sX; }\r\n}\r\n' \
+    "$tag" "$tag" "$tag" "$tag" "$tag" > "$root/src/Outer.java"
+  mkdir -p "$root/docs/decisions"
+  printf '| ADR-%s | 条目 |\n' "$id" > "$root/docs/decisions.md"
+  printf '旧记录\n' > "$root/docs/decisions/ADR-0$id-case.md"
+  out="$(run_lint diff "$root")"
+  [[ "$(rule_count "$out" VS09)" == 1 && "$out" == *$'VS09\tsrc/Demo.java:4\t'* ]] || fail "插入点不准确（${seed}）"
+  [[ "$(rule_count "$out" VS07)" == 2 && "$out" == *$'VS07\tsrc/Outer.java:3\t'* && "$out" == *$'VS07\tsrc/Outer.java:4\t'* ]] || fail "重载或引用计数错误（${seed}）"
+  must_flag "四位编号不能代替三位编号" docs "$root" VD08
+  mv "$root/docs/decisions/ADR-0$id-case.md" "$root/docs/decisions/ADR-$id-case.md"
+  must_not_flag "三位编号正确匹配" docs "$root" VD08
+  pass "属性：多插入点、重载方法与决策编号匹配（${seed}）"
+}
 
+prop_bulk_scans
 prop_install_boundaries
 prop_git_upgrades
 prop_diff_inputs
